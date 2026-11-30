@@ -361,12 +361,38 @@ def update_backtest_session_results(
     BacktestSession.update(**d).where(session_liveness.fenced(BacktestSession, BacktestSession.id == id)).execute()
 
 
+def _listing_fields() -> list:
+    """
+    The columns a list of sessions needs: what the listing transformer returns, plus what the
+    liveness check reads. Result columns (chart data, trades, equity curve) are left out because
+    one session can hold over 100 MB of them, and a page lists 50 sessions. A column that is not
+    listed here reads as None on the returned sessions.
+    """
+    return [
+        BacktestSession.id,
+        BacktestSession.status,
+        BacktestSession.metrics,
+        BacktestSession.state,
+        BacktestSession.title,
+        BacktestSession.description,
+        BacktestSession.strategy_codes,
+        BacktestSession.exception,
+        BacktestSession.execution_duration,
+        BacktestSession.created_at,
+        BacktestSession.updated_at,
+        BacktestSession.claimed_by,
+        BacktestSession.claim_id,
+        BacktestSession.heartbeat_at,
+    ]
+
+
 def get_backtest_sessions(limit: int = 50, offset: int = 0, title_search: str = None, status_filter: str = None, date_filter: str = None) -> list:
     """
     Returns a list of BacktestSession objects sorted by most recently updated.
-    Excludes draft sessions by default.
+    Excludes draft sessions by default. Only the columns in _listing_fields() are loaded;
+    use get_backtest_session_by_id() for the results of a session.
     """
-    query = BacktestSession.select().where(BacktestSession.status != 'draft').order_by(BacktestSession.updated_at.desc())
+    query = BacktestSession.select(*_listing_fields()).where(BacktestSession.status != 'draft').order_by(BacktestSession.updated_at.desc())
     
     # Apply title filter (case-insensitive)
     if title_search:
@@ -415,25 +441,13 @@ def purge_backtest_sessions(days_old: int = None) -> int:
         if days_old is not None and days_old > 0:
             threshold = current_timestamp - (days_old * 24 * 60 * 60 * 1000)
             
-            all_sessions = BacktestSession.select()
-            sessions_to_delete = []
-            
-            for session in all_sessions:
-                try:
-                    session_updated_at = int(session.updated_at) if session.updated_at else 0
-                    if session_updated_at < threshold:
-                        sessions_to_delete.append(session.id)
-                except (ValueError, TypeError):
-                    continue
-            
-            deleted_count = 0
-            for session_id in sessions_to_delete:
-                try:
-                    _delete_chart_images(str(session_id))
-                    BacktestSession.delete().where(BacktestSession.id == session_id).execute()
-                    deleted_count += 1
-                except Exception:
-                    pass
+            # Match on the date in SQL and fetch ids only: full rows carry chart data, and a large
+            # history does not fit in memory.
+            is_old = BacktestSession.updated_at < threshold
+            old_ids = [str(s.id) for s in BacktestSession.select(BacktestSession.id).where(is_old)]
+            deleted_count = BacktestSession.delete().where(is_old).execute()
+            for session_id in old_ids:
+                _delete_chart_images(session_id)
         else:
             all_ids = [str(s.id) for s in BacktestSession.select(BacktestSession.id)]
             for session_id in all_ids:
@@ -454,7 +468,7 @@ def update_backtest_session_state(id: str, state: dict) -> None:
         for key in ['debug_mode', 'export_chart', 'export_csv', 'export_json', 'export_pdf', 'fast_mode', 'benchmark']:
             if key in state['form']:
                 state['form'][key] = jh.normalize_bool(state['form'].get(key))
-    existing = BacktestSession.select().where(BacktestSession.id == id).first()
+    existing = BacktestSession.select(BacktestSession.id).where(BacktestSession.id == id).first()
     
     if existing:
         # Update existing session's state
