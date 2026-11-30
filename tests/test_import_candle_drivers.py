@@ -514,3 +514,34 @@ def test_hyperliquid_starting_time_refines_day_to_minute_within_retention(monkey
 
     monkeypatch.setattr(requests, 'post', post_old)
     assert driver.get_starting_time('BTC-USD') == day
+
+
+def test_lighter_starting_time_is_the_first_minute_candle(monkeypatch):
+    # regression: Lighter returns the newest `count_back` candles of a window, so the single
+    # wide 1m lookup answered "now - 500 minutes" and clipped every import to that.
+    driver = drivers['Lighter Perpetual']()
+    driver._market_ids = {'BTC-USD': 1}
+    day, hour, minute = 1_737_072_000_000, 1_737_100_800_000, 1_737_103_380_000
+    now = 1_796_000_000_000
+    step = {'1d': 86_400_000, '1h': 3_600_000, '1m': 60_000}
+    calls = []
+
+    def get(url, params=None):
+        resolution, start, end = params['resolution'], params['start_timestamp'], params['end_timestamp']
+        calls.append((resolution, start, end))
+        first = max(minute // step[resolution] * step[resolution], -(-start // step[resolution]) * step[resolution])
+        candles = list(range(first, end + 1, step[resolution]))[-params['count_back']:]
+        return FakeResponse({'code': 200, 'c': [
+            {'t': t, 'o': 1, 'h': 3, 'l': 0.5, 'c': 2, 'v': 4} for t in candles
+        ]})
+
+    monkeypatch.setattr(requests, 'get', get)
+    monkeypatch.setattr('jesse.helpers.now', lambda force_fresh=False: now)
+
+    assert driver.get_starting_time('BTC-USD') == minute
+    assert [call[0] for call in calls] == ['1d', '1h', '1m']
+    assert calls[1][1:] == (day, day + 86_399_999) and calls[2][1:] == (hour, hour + 3_599_999)
+
+    # A market with no candles at all has no listing time to clip to.
+    monkeypatch.setattr(requests, 'get', lambda url, params=None: FakeResponse({'code': 200, 'c': []}))
+    assert driver.get_starting_time('BTC-USD') is None
