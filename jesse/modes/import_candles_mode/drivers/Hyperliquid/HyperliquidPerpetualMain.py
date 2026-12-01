@@ -15,7 +15,10 @@ class HyperliquidPerpetualMain(CandleExchange):
         self.all_org_symbols = {}
 
     def get_starting_time(self, symbol: str) -> Union[int, None]:
-        base_symbol = jh.get_base_asset(symbol)
+        if self.all_org_symbols == {}:
+            self.get_available_symbols()
+        # HIP-3 markets are queried with their dex prefix (e.g. "xyz:XYZ100"), like fetch() does.
+        coin = self.all_org_symbols.get(symbol, jh.get_base_asset(symbol))
         headers = {
             'Content-Type': 'application/json',
         }
@@ -24,7 +27,7 @@ class HyperliquidPerpetualMain(CandleExchange):
             payload = {
                 'type': 'candleSnapshot',
                 'req': {
-                    'coin': base_symbol,
+                    'coin': coin,
                     'interval': interval,
                     'startTime': start_time,
                     'endTime': end_time,
