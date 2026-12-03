@@ -491,6 +491,29 @@ def test_bitfinex_starting_time_is_the_first_minute_candle(monkeypatch):
         driver.get_starting_time('NOPE-USD')
 
 
+def test_hyperliquid_starting_time_queries_hip3_markets_with_their_dex_prefix(monkeypatch):
+    # HIP-3 candles are only served under the dex-prefixed name, e.g. "xyz:XYZ100".
+    driver = drivers['Hyperliquid Perpetual']()
+    listing = 1_760_000_000_000
+    coins = []
+
+    def post(url, json=None, headers=None):
+        if json['type'] == 'allPerpMetas':
+            return FakeResponse([
+                {'universe': [{'name': 'BTC'}]},
+                {'universe': [{'name': 'xyz:XYZ100'}]},
+            ])
+        coins.append(json['req']['coin'])
+        if json['req']['coin'] != 'xyz:XYZ100':
+            return FakeResponse([])
+        return FakeResponse([{'t': listing, 'o': '1', 'c': '2', 'h': '3', 'l': '0.5', 'v': '4'}])
+
+    monkeypatch.setattr(requests, 'post', post)
+
+    assert driver.get_starting_time('XYZ100-USD') == listing
+    assert set(coins) == {'xyz:XYZ100'}
+
+
 def test_hyperliquid_starting_time_refines_day_to_minute_within_retention(monkeypatch):
     driver = drivers['Hyperliquid Perpetual']()
     driver.all_org_symbols = {'HYPE-USD': 'HYPE', 'BTC-USD': 'BTC'}
@@ -515,26 +538,3 @@ def test_hyperliquid_starting_time_refines_day_to_minute_within_retention(monkey
 
     monkeypatch.setattr(requests, 'post', post_old)
     assert driver.get_starting_time('BTC-USD') == day
-
-
-def test_hyperliquid_starting_time_queries_hip3_markets_with_their_dex_prefix(monkeypatch):
-    # HIP-3 candles are only served under the dex-prefixed name, e.g. "xyz:XYZ100".
-    driver = drivers['Hyperliquid Perpetual']()
-    listing = 1_760_000_000_000
-    coins = []
-
-    def post(url, json=None, headers=None):
-        if json['type'] == 'allPerpMetas':
-            return FakeResponse([
-                {'universe': [{'name': 'BTC'}]},
-                {'universe': [{'name': 'xyz:XYZ100'}]},
-            ])
-        coins.append(json['req']['coin'])
-        if json['req']['coin'] != 'xyz:XYZ100':
-            return FakeResponse([])
-        return FakeResponse([{'t': listing, 'o': '1', 'c': '2', 'h': '3', 'l': '0.5', 'v': '4'}])
-
-    monkeypatch.setattr(requests, 'post', post)
-
-    assert driver.get_starting_time('XYZ100-USD') == listing
-    assert set(coins) == {'xyz:XYZ100'}
