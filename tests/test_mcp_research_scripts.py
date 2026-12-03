@@ -446,7 +446,14 @@ def test_a_finished_status_means_the_final_record_is_already_saved(project, api,
     assert finished['status'] == record['status'] == 'succeeded'
 
 
-@pytest.mark.filterwarnings('ignore::pytest.PytestUnhandledThreadExceptionWarning')
+@pytest.fixture
+def default_thread_excepthook(monkeypatch):
+    # These fault injections intentionally raise in the supervisor thread.
+    # A preceding backtest can install Jesse's handler, which exits the process.
+    monkeypatch.setattr(threading, 'excepthook', threading.__excepthook__)
+
+
+@pytest.mark.usefixtures('default_thread_excepthook')
 def test_a_job_whose_supervision_fails_is_saved_as_failed(project, api, monkeypatch):
     def fail(job):
         raise RuntimeError('supervision failed')
@@ -461,7 +468,7 @@ def test_a_job_whose_supervision_fails_is_saved_as_failed(project, api, monkeypa
     assert 'lost track' in record['message']
 
 
-@pytest.mark.filterwarnings('ignore::pytest.PytestUnhandledThreadExceptionWarning')
+@pytest.mark.usefixtures('default_thread_excepthook')
 def test_a_final_save_that_fails_with_another_error_still_saves_the_job_as_failed(project, api, monkeypatch):
     real_write = research_jobs._write_record
     failed_once = []
