@@ -57,24 +57,39 @@ class LighterMain(CandleExchange):
 
     def get_starting_time(self, symbol: str) -> int:
         market_id = self._market_id(symbol)
-        # Lighter only keeps ~130 days of history; probe from 200 days ago and return the
-        # timestamp of the oldest 1m candle it actually serves.
+
+        def first_candle(resolution: str, start: int, end: int) -> Union[int, None]:
+            params = {
+                'market_id': market_id,
+                'resolution': resolution,
+                'start_timestamp': start,
+                'end_timestamp': end,
+                'count_back': self.count,
+            }
+            response = requests.get(f'{self.endpoint}/api/v1/candles', params=params)
+            self.validate_response(response)
+            candles = response.json().get('c', []) or []
+            # candles are oldest-first; 't' is the open timestamp in ms
+            return int(candles[0]['t']) if candles else None
+
+        # Lighter answers with the NEWEST `count_back` candles of the window, so one wide 1m
+        # request only ever returned "now - 500 minutes". Walk daily candles forward in
+        # 500-day windows to find the listing day, then narrow it to the hour and the minute.
+        day_ms = 86_400_000
         end = jh.now(force_fresh=True)
-        start = end - (200 * 24 * 60 * 60 * 1000)
-        params = {
-            'market_id': market_id,
-            'resolution': '1m',
-            'start_timestamp': start,
-            'end_timestamp': end,
-            'count_back': 500,
-        }
-        response = requests.get(f'{self.endpoint}/api/v1/candles', params=params)
-        self.validate_response(response)
-        candles = response.json().get('c', []) or []
-        if not candles:
-            return start
-        # candles are oldest-first; 't' is the open timestamp in ms
-        return int(candles[0]['t'])
+        start = 1_704_067_200_000  # 2024-01-01, before Lighter mainnet opened
+        first_timestamp = None
+        while start <= end and first_timestamp is None:
+            first_timestamp = first_candle('1d', start, min(start + (self.count - 1) * day_ms, end))
+            start += self.count * day_ms
+        if first_timestamp is None:
+            return None
+        for resolution, window_ms in (('1h', day_ms), ('1m', 3_600_000)):
+            refined = first_candle(resolution, first_timestamp, first_timestamp + window_ms - 1)
+            if refined is None:
+                break
+            first_timestamp = refined
+        return first_timestamp
 
     def fetch(self, symbol: str, start_timestamp: int, timeframe: str = '1m') -> Union[list, None]:
         market_id = self._market_id(symbol)
