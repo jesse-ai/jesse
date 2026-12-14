@@ -29,11 +29,11 @@ def er(candles: np.ndarray, period: int = 5, source_type: str = "close", sequent
 
     source = get_candle_source(candles, source_type=source_type)
 
-    change = np.abs(np.diff(source, period))
+    change = np.abs(source[period:] - source[:-period])
     abs_dif = np.abs(np.diff(source))
     swv = sliding_window_view(abs_dif, window_shape=period)
-    volatility = swv.sum()
+    volatility = swv.sum(axis=1)
 
-    res = change / volatility
+    res = np.divide(change, volatility, out=np.zeros_like(change), where=volatility != 0)
 
     return same_length(candles, res) if sequential else res[-1]

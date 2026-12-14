@@ -656,7 +656,7 @@ def test_er():
     candles = np.array(test_candles_19)
     single = ta.er(candles)
     seq = ta.er(candles, sequential=True)
-    assert round(single, 2) == 0.02
+    assert round(single, 2) == 0.95
     assert len(seq) == len(candles)
     assert round(seq[-1], 2) == round(single, 2)
 
