@@ -49,7 +49,8 @@ Creates a draft session you can then run.
   `leverage_mode` (`"cross"` / `"isolated"`, must be supported by the exchange),
   `balance`, `warm_up_candles`, and `config_overrides` (JSON object; for this mode
   only `warm_up_candles` and `exchange` with `fee`, `balance`, `futures_leverage`,
-  `futures_leverage_mode`, e.g. `{"exchange": {"fee": 0.0002}}`; named arguments
+  `futures_leverage_mode`, `simulation_model` (`spot` / `perpetual_futures` / `margin`) and
+  `annualization` (`252` / `365`), e.g. `{"exchange": {"fee": 0.0002}}`; named arguments
   win over it). Omitted ones come from the saved **significance test** defaults for
   that exchange, else Jesse's built-in defaults (exchange's listed fee else 0.0006,
   leverage 5 cross, balance 10,000, 210 warm-up candles). Invalid values are refused

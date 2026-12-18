@@ -49,13 +49,13 @@ The run settings shared by all four research draft tools (backtest, optimization
 | `leverage_mode` | `"cross"` or `"isolated"`; must be a mode the exchange supports |
 | `balance` | Starting balance (more than 0) |
 | `warm_up_candles` | Candles loaded before the start date to warm up indicators |
-| `config_overrides` | JSON object for any other run-config field of the mode. Backtest: `logging` (the log flags), `warm_up_candles` and `exchange` (`fee`, `balance`, `futures_leverage`, `futures_leverage_mode`), e.g. `{"exchange": {"fee": 0.0002, "futures_leverage": 20}}`. Named arguments win over it |
+| `config_overrides` | JSON object for any other run-config field of the mode. Backtest: `logging` (the log flags), `warm_up_candles` and `exchange` (`fee`, `balance`, `futures_leverage`, `futures_leverage_mode`, `simulation_model`: `spot` / `perpetual_futures` / `margin`, `annualization`: `252` / `365`), e.g. `{"exchange": {"fee": 0.0002, "futures_leverage": 20}}`. Named arguments win over it |
 
-- Omitted settings come from the saved backtest defaults for that exchange, else Jesse's built-in defaults (fee: the exchange's listed fee, else 0.0006; leverage 1, cross; balance 10,000; 210 warm-up candles).
+- Omitted settings come from the saved backtest defaults for that exchange, else Jesse's built-in defaults (fee: the exchange's listed fee, else 0.0006; simulation model and annualization: the exchange's own, which is 252 for stock, index, currency and commodity data such as Custom Data and FMP; leverage 1, cross; balance 10,000; 210 warm-up candles).
 - Invalid values (fee outside 0..1, fractional leverage, unsupported leverage mode, unknown `config_overrides` fields) are refused with an error and nothing is created.
 - The response shows what the draft will run with:
   - `run_config`: exactly the config the draft runs with
-  - `config_source`: per field, one of `explicit` (this call), `stored` (already in the draft), `tool_default` (the MCP tool's own default), `saved_default` (saved defaults for this mode and exchange), `exchange_default` (the exchange's listed fee), `hard_default` (Jesse's built-in value)
+  - `config_source`: per field, one of `explicit` (this call), `stored` (already in the draft), `tool_default` (the MCP tool's own default), `saved_default` (saved defaults for this mode and exchange), `exchange_default` (the exchange's listed fee, simulation model or annualization), `hard_default` (Jesse's built-in value)
   - `config_warnings` (only when there are any): a fee or leverage that is only Jesse's built-in default, or a leverage ignored on spot. When you see one, pass the value explicitly.
 
 MCP-created drafts automatically populate the session notes fields that the dashboard already uses:

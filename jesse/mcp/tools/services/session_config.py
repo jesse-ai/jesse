@@ -60,10 +60,22 @@ def _merge(target: dict, source: object) -> dict:
 def _exchange_config(exchange_name: str, value: object, default_leverage: int) -> dict:
     metadata = exchange_info.get(exchange_name, {})
     supplied = value if isinstance(value, dict) else {}
-    exchange_type = metadata.get('type') or supplied.get('type') or 'futures'
+    # Like the Dashboard's tabs: the saved or requested market type and annualization win,
+    # and the exchange's own ones are the defaults.
+    default_model = _normalize_simulation_model(
+        metadata.get('simulation_model') or metadata.get('type'), 'perpetual_futures',
+    )
+    simulation_model = _normalize_simulation_model(
+        supplied.get('simulation_model') or supplied.get('type'), default_model,
+    )
+    exchange_type = _legacy_type(simulation_model)
     config = {
         'name': exchange_name,
         'type': exchange_type,
+        'simulation_model': simulation_model,
+        'annualization': _normalize_annualization(
+            supplied.get('annualization'), _exchange_annualization(metadata),
+        ),
         'balance': supplied.get('balance', 10_000),
         'fee': supplied.get('fee', metadata.get('fee', 0.0006)),
     }
@@ -86,8 +98,9 @@ def _exchange_config(exchange_name: str, value: object, default_leverage: int) -
 def _mode_defaults(mode: str, exchange_name: str) -> dict:
     # Backtests default to unleveraged execution; the research modes use the
     # Dashboard's 5x futures default when no saved session preference exists.
-    leverage = 1 if mode == 'backtest' else 5
-    exchange = _exchange_config(exchange_name, {}, leverage)
+    # The exchange's own values are filled in last, by _exchange_config, so a saved legacy
+    # `type` is not outvoted by a default `simulation_model`.
+    exchange = {'name': exchange_name}
     if mode == 'backtest':
         return {
             'logging': deepcopy(_BASE_LOGGING),
@@ -219,8 +232,17 @@ DRAFT_CONFIG_ARGUMENTS = {
     'warm_up_candles': ('warm_up_candles',),
 }
 _ARGUMENT_NAMES = {path: name for name, path in DRAFT_CONFIG_ARGUMENTS.items()}
-_EXCHANGE_OVERRIDE_KEYS = ('balance', 'fee', 'futures_leverage', 'futures_leverage_mode')
+# The run-config values an exchange's listing provides when nothing is saved or requested.
+_EXCHANGE_DEFAULT_PATHS = {
+    ('exchange', 'fee'): lambda info: 'fee' in info,
+    ('exchange', 'simulation_model'): lambda info: bool(info.get('simulation_model') or info.get('type')),
+    ('exchange', 'annualization'): lambda info: bool(info.get('annualization') or info.get('asset_class')),
+}
+_EXCHANGE_OVERRIDE_KEYS = (
+    'balance', 'fee', 'futures_leverage', 'futures_leverage_mode', 'simulation_model', 'annualization',
+)
 _LEVERAGE_KEYS = ('futures_leverage', 'futures_leverage_mode')
+_SIMULATION_MODELS = ('spot', 'perpetual_futures', 'margin')
 _OBJECTIVE_FUNCTIONS = ('sharpe', 'calmar', 'sortino', 'omega', 'serenity', 'smart sharpe', 'smart sortino')
 _MODE_LABELS = {
     'backtest': 'backtests',
@@ -297,6 +319,14 @@ def _validate_overrides(mode: str, exchange_name: str, overrides: dict) -> None:
         _check_number(('exchange', 'balance'), exchange['balance'], 0, strict_minimum=True)
     if 'futures_leverage' in exchange:
         _check_number(('exchange', 'futures_leverage'), exchange['futures_leverage'], 1, integer=True)
+    if 'simulation_model' in exchange and exchange['simulation_model'] not in _SIMULATION_MODELS:
+        raise ValueError(
+            f"{_label(('exchange', 'simulation_model'))} must be one of: {', '.join(_SIMULATION_MODELS)}."
+        )
+    if 'annualization' in exchange and (
+        isinstance(exchange['annualization'], bool) or exchange['annualization'] not in (252, 365)
+    ):
+        raise ValueError(f"{_label(('exchange', 'annualization'))} must be 252 or 365.")
     if 'futures_leverage_mode' in exchange:
         leverage_mode = exchange['futures_leverage_mode']
         supported = (exchange_info.get(exchange_name) or {}).get('supported_leverage_modes') or ['cross', 'isolated']
@@ -408,7 +438,7 @@ def run_config_sources(
             source = 'tool_default'
         elif _get_path(saved, path)[0]:
             source = 'saved_default'
-        elif path == ('exchange', 'fee') and 'fee' in (exchange_info.get(exchange_name) or {}):
+        elif path in _EXCHANGE_DEFAULT_PATHS and _EXCHANGE_DEFAULT_PATHS[path](exchange_info.get(exchange_name) or {}):
             source = 'exchange_default'
         else:
             source = 'hard_default'

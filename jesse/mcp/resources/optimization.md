@@ -99,7 +99,7 @@ Returns: `{ "status": "success", "session_id": "<uuid>", "draft_state": {...},
 | `leverage_mode` | `"cross"` or `"isolated"`, must be supported by the exchange |
 | `balance` | Starting balance |
 | `warm_up_candles` | Candles loaded before each start date |
-| `config_overrides` | JSON object for any other optimization run-config field: `objective_function`, `trials`, `cpu_cores`, `best_candidates_count`, `warm_up_candles`, `exchange` (`fee`, `balance`, `futures_leverage`, `futures_leverage_mode`), e.g. `{"exchange": {"fee": 0.0002, "futures_leverage": 20}}`. Named arguments (including `trials`, `objective_function`, `best_candidates_count`, `cpu_cores`) win over it |
+| `config_overrides` | JSON object for any other optimization run-config field: `objective_function`, `trials`, `cpu_cores`, `best_candidates_count`, `warm_up_candles`, `exchange` (`fee`, `balance`, `futures_leverage`, `futures_leverage_mode`, `simulation_model`: `spot` / `perpetual_futures` / `margin`, `annualization`: `252` / `365`), e.g. `{"exchange": {"fee": 0.0002, "futures_leverage": 20}}`. Named arguments (including `trials`, `objective_function`, `best_candidates_count`, `cpu_cores`) win over it |
 
 - Omitted settings come from the saved **optimization** defaults for that exchange, else
   Jesse's built-in defaults (fee: the exchange's listed fee, else 0.0006; leverage 5,

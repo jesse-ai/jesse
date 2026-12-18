@@ -129,9 +129,13 @@ def test_session_config_uses_exchange_saved_defaults_and_explicit_overrides():
     }
     assert config['exchange'] == {
         'name': 'Binance Spot',
-        'type': 'spot',
+        'type': 'futures',
+        'simulation_model': 'perpetual_futures',
+        'annualization': 365,
         'balance': 12_000,
         'fee': 0.001,
+        'futures_leverage_mode': 'cross',
+        'futures_leverage': 20,
     }
 
     significance = resolve_session_run_config(
@@ -213,6 +217,8 @@ def test_backtest_engine_config_keeps_the_session_exchange_snapshot():
         'Binance Spot': {
             'name': 'Binance Spot',
             'type': 'spot',
+            'simulation_model': 'spot',
+            'annualization': 365,
             'balance': 5_000,
             'fee': 0.002,
         }

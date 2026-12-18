@@ -147,7 +147,7 @@ Returns: `{ "status": "success", "session_id": "<uuid>", "draft_state": {...},
 | `leverage_mode` | `"cross"` or `"isolated"`, must be supported by the exchange |
 | `balance` | Starting balance |
 | `warm_up_candles` | Candles loaded before the start date |
-| `config_overrides` | JSON object for any other Monte Carlo run-config field: `cpu_cores`, `warm_up_candles`, `exchange` (`fee`, `balance`, `futures_leverage`, `futures_leverage_mode`), e.g. `{"exchange": {"fee": 0.0002, "futures_leverage": 20}}`. Named run-setting arguments win over it |
+| `config_overrides` | JSON object for any other Monte Carlo run-config field: `cpu_cores`, `warm_up_candles`, `exchange` (`fee`, `balance`, `futures_leverage`, `futures_leverage_mode`, `simulation_model`: `spot` / `perpetual_futures` / `margin`, `annualization`: `252` / `365`), e.g. `{"exchange": {"fee": 0.0002, "futures_leverage": 20}}`. Named run-setting arguments win over it |
 
 - Omitted settings come from the saved **Monte Carlo** defaults for that exchange, else
   Jesse's built-in defaults (fee: the exchange's listed fee, else 0.0006; leverage 5, cross;

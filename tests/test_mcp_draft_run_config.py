@@ -173,8 +173,8 @@ def test_every_create_tool_stores_the_requested_run_settings(monkeypatch, saved_
     stored = result['draft_state']['form']['config']
     assert stored == result['run_config']
     assert stored['exchange'] == {
-        'name': FUTURES, 'type': 'futures', 'balance': 25_000, 'fee': 0.0002,
-        'futures_leverage_mode': 'isolated', 'futures_leverage': 20,
+        'name': FUTURES, 'type': 'futures', 'simulation_model': 'perpetual_futures', 'annualization': 365,
+        'balance': 25_000, 'fee': 0.0002, 'futures_leverage_mode': 'isolated', 'futures_leverage': 20,
     }
     assert stored['warm_up_candles'] == 300
     for field in ('exchange.fee', 'exchange.futures_leverage', 'exchange.futures_leverage_mode',
