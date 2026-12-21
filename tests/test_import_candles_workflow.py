@@ -2,11 +2,13 @@ import json
 from types import SimpleNamespace
 
 import arrow
+import numpy as np
 import pytest
 
 from jesse import exceptions
 import jesse.modes.import_candles_mode as importer
 from jesse.modes.import_candles_mode.drivers.interface import CandleExchange
+from jesse.services import session_status
 
 
 class _Expression:
@@ -186,6 +188,314 @@ def test_import_resume_skips_complete_page_without_duplicate_fetch(monkeypatch):
     assert state['stored'][0].timestamp == start + 720 * 60_000
     assert '720 observed candles' in result
     assert 'Existing rows were retained' in result
+
+
+_HOUR = 3_600_000
+_DAY = 86_400_000
+_WARMUP_START = arrow.get('2024-01-01T00:00:00Z').int_timestamp * 1000
+
+
+@pytest.fixture
+def sqlite_candle_table():
+    """The real Candle model on a throwaway in-memory table, unique per series and minute."""
+    import peewee
+    from jesse.models.Candle import Candle
+
+    db = peewee.SqliteDatabase(':memory:')
+    with db.bind_ctx([Candle]):
+        db.execute_sql("""
+            CREATE TABLE candle (
+                id TEXT NOT NULL PRIMARY KEY, timestamp BIGINT NOT NULL, open REAL NOT NULL,
+                close REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, volume REAL NOT NULL,
+                exchange VARCHAR(255) NOT NULL, symbol VARCHAR(255) NOT NULL, timeframe VARCHAR(255),
+                UNIQUE (exchange, symbol, timeframe, timestamp)
+            )
+        """)
+        yield Candle
+
+
+def _store_minutes(candle_model, exchange, symbol, first_timestamp, last_timestamp, step_minutes=1):
+    rows = [
+        {
+            'id': f'{exchange}-{symbol}-{timestamp}', 'timestamp': timestamp, 'open': 1.0, 'close': 1.0,
+            'high': 1.0, 'low': 1.0, 'volume': 1.0, 'exchange': exchange, 'symbol': symbol, 'timeframe': '1m',
+        }
+        for timestamp in range(first_timestamp, last_timestamp + 1, step_minutes * 60_000)
+    ]
+    for offset in range(0, len(rows), 5_000):
+        candle_model.insert_many(rows[offset:offset + 5_000]).execute()
+
+
+def _run_against_table(monkeypatch, provider, exchange, symbol, start_date, fixed_now):
+    """Run an import with the real bounds query and inserts; only the provider and clock are fake."""
+    from jesse.services.db import database
+
+    monkeypatch.setattr(importer, 'historical_provider_names', [exchange])
+    monkeypatch.setattr(
+        importer, 'build_historical_provider_registry', lambda ids: SimpleNamespace(get=lambda id: provider),
+    )
+    monkeypatch.setattr(importer, '_store_import_progress', lambda *values: None)
+    monkeypatch.setattr(importer.arrow, 'utcnow', lambda: fixed_now)
+    monkeypatch.setattr(importer.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(database, 'open_connection', lambda: None)
+    monkeypatch.setattr(database, 'close_connection', lambda: None)
+    return importer.run('client-table', exchange, symbol, start_date, running_via_dashboard=False)
+
+
+_EXCHANGE, _SYMBOL = 'Binance Perpetual Futures', 'BTC-USDT'
+
+
+def _date(value: str) -> int:
+    return arrow.get(value).int_timestamp * 1000
+
+
+def _store_with_holes(candle_model, first: str, last: str, holes: list[tuple[str, str]], step_minutes: int = 1):
+    """Store minutes from ``first`` up to ``last`` except in each ``[hole start, hole end)``."""
+    cursor = _date(first)
+    for hole_start, hole_end in holes:
+        if _date(hole_start) > cursor:
+            _store_minutes(candle_model, _EXCHANGE, _SYMBOL, cursor, _date(hole_start) - 60_000, step_minutes)
+        cursor = _date(hole_end)
+    _store_minutes(candle_model, _EXCHANGE, _SYMBOL, cursor, _date(last) - 60_000, step_minutes)
+
+
+def _follow_the_warmup_messages(monkeypatch, start: str, count: int, timeframe: str, now: str, max_rounds: int = 3):
+    """Load a warmup and, while it errors, import from the date its message names, as a user would.
+
+    Returns the messages and the warmup that finally loads.
+    """
+    from jesse.exceptions import WarmupCandlesNotFound
+    from jesse.services import candle_service
+
+    messages = []
+    for _ in range(max_rounds + 1):
+        try:
+            return messages, candle_service._get_observed_warmup_candles_from_db(
+                _EXCHANGE, _SYMBOL, _date(start), count, timeframe,
+            )
+        except WarmupCandlesNotFound as error:
+            messages.append(str(error))
+            assert error.import_start_date is not None, str(error)
+            assert str(error).startswith(
+                f'Import candles for {_SYMBOL} on {_EXCHANGE} starting {error.import_start_date}, then run the backtest again.'
+            )
+            # Status polls show only the start of a long message; the date must be in it.
+            assert error.import_start_date in session_status._short_error(SimpleNamespace(exception=str(error)))
+            driver = _FakeDriver([])
+            driver.name = _EXCHANGE
+            _run_against_table(monkeypatch, driver, _EXCHANGE, _SYMBOL, error.import_start_date, arrow.get(now))
+    raise AssertionError(f'Still missing after {max_rounds} imports: {messages}')
+
+
+def _assert_complete_warmup(warmup, start: str, count: int, timeframe_minutes: int):
+    first = _date(start) - count * timeframe_minutes * 60_000
+    assert len(warmup) == count * timeframe_minutes
+    assert (warmup[0, 0], warmup[-1, 0]) == (first, _date(start) - 60_000)
+    assert (np.diff(warmup[:, 0]) == 60_000).all()
+
+
+def test_following_the_message_fills_a_gap_inside_the_window(monkeypatch, sqlite_candle_table):
+    # Stored through 2023-12-31 01:59, nothing for 22 hours, then the trading day.
+    _store_with_holes(sqlite_candle_table, '2023-12-30', '2024-01-02', [('2023-12-31T02:00', '2024-01-01')])
+
+    messages, warmup = _follow_the_warmup_messages(monkeypatch, '2024-01-01', 10, '1h', '2024-01-02')
+
+    assert len(messages) == 1
+    assert 'none are stored from 2023-12-31 02:00 to 2024-01-01 00:00' in messages[0]
+    assert 'starting 2023-12-31, then run the backtest again.' in messages[0]
+    _assert_complete_warmup(warmup, '2024-01-01', 10, 60)
+
+
+def test_following_the_message_fills_a_window_that_begins_inside_a_months_long_gap(monkeypatch, sqlite_candle_table):
+    # An older import that stopped on 2023-07-10 at 14:19, and a newer one from 2024-01-01.
+    _store_with_holes(sqlite_candle_table, '2023-06-01', '2024-01-02', [('2023-07-10T14:20', '2024-01-01')])
+
+    messages, warmup = _follow_the_warmup_messages(monkeypatch, '2024-01-01', 500, '1h', '2024-01-02')
+
+    assert len(messages) == 1
+    assert 'none are stored from 2023-11-20 00:00 to 2024-01-01 00:00' in messages[0]
+    assert 'starting 2023-11-20, then run the backtest again.' in messages[0]
+    _assert_complete_warmup(warmup, '2024-01-01', 500, 60)
+
+
+@pytest.mark.parametrize('start, count, expected_date', [
+    ('2026-11-01', 24, '2026-10-30'),  # the hole begins inside the window
+    ('2026-10-18', 60, '2026-10-13'),  # the window begins inside the hole
+])
+def test_following_the_message_fills_both_btc_holes_of_the_real_database(
+        monkeypatch, sqlite_candle_table, start, count, expected_date,
+):
+    # The two holes Binance Perpetual Futures BTC-USDT has in the development database.
+    _store_with_holes(sqlite_candle_table, '2026-10-08', '2026-11-02', [
+        ('2026-10-12T21:20', '2026-10-18'),
+        ('2026-10-30T16:29', '2026-11-01'),
+    ])
+
+    messages, warmup = _follow_the_warmup_messages(monkeypatch, start, count, '1h', '2026-11-03')
+
+    assert len(messages) == 1
+    assert f'starting {expected_date}, then run the backtest again.' in messages[0]
+    _assert_complete_warmup(warmup, start, count, 60)
+
+
+@pytest.mark.parametrize('holes, rounds', [
+    # Filling the longer of two gaps leaves at most half of the window empty: one round.
+    ([('2023-12-29T00:30', '2023-12-30'), ('2023-12-30T00:30', '2023-12-31')], 1),
+    # With a third, the second import fills the next longest gap.
+    ([('2023-12-29T00:30', '2023-12-30'), ('2023-12-30T00:30', '2023-12-31'), ('2023-12-31T00:30', '2024-01-01')], 2),
+])
+def test_following_the_messages_fills_a_window_with_several_gaps(monkeypatch, sqlite_candle_table, holes, rounds):
+    # 36 hourly candles may come from 2023-12-29 on: 72 hours, of which 36 must hold rows.
+    _store_with_holes(sqlite_candle_table, '2023-12-25', '2024-01-02', holes)
+
+    messages, warmup = _follow_the_warmup_messages(monkeypatch, '2024-01-01', 36, '1h', '2024-01-02')
+
+    assert len(messages) == rounds
+    # 36 completed hours before the start; a gap that is left is allowed inside the window.
+    assert len(np.unique(warmup[:, 0] // _HOUR)) == 36
+    assert warmup[0, 0] >= _date('2023-12-29') and warmup[-1, 0] < _date('2024-01-01')
+
+
+def test_a_thin_markets_warmup_error_says_importing_wont_help(sqlite_candle_table):
+    from jesse.exceptions import WarmupCandlesNotFound
+    from jesse.services import candle_service
+
+    # One trade every 15 minutes: a third of the 5-minute candles hold rows, and no gap is an hour.
+    _store_with_holes(sqlite_candle_table, '2023-12-30', '2024-01-02', [], step_minutes=15)
+
+    with pytest.raises(WarmupCandlesNotFound) as error:
+        candle_service._get_observed_warmup_candles_from_db(_EXCHANGE, _SYMBOL, _date('2024-01-01'), 100, '5m')
+
+    assert error.value.import_start_date is None
+    assert str(error.value).startswith(f"Importing won't add the missing warm-up candles for {_SYMBOL} on {_EXCHANGE}.")
+    assert 'Only 96 of 100 required completed 5m warmup candles' in str(error.value)
+    assert 'The longest gap in that period, from 2023-12-31 00:01 to 2023-12-31 00:15, is shorter than an hour' in str(error.value)
+
+
+def test_a_thin_markets_warmup_error_is_stored_on_its_backtest_session(monkeypatch, sqlite_candle_table):
+    import importlib
+    import peewee
+    import jesse.helpers as jh
+    from jesse.exceptions import WarmupCandlesNotFound
+    from jesse.modes import backtest_mode
+    from jesse.services import candle_service
+
+    backtest_session = importlib.import_module('jesse.models.BacktestSession').BacktestSession
+    _store_with_holes(sqlite_candle_table, '2023-12-30', '2024-01-02', [], step_minutes=15)
+    with pytest.raises(WarmupCandlesNotFound) as warmup_error:
+        candle_service._get_observed_warmup_candles_from_db(_EXCHANGE, _SYMBOL, _date('2024-01-01'), 100, '5m')
+    published = []
+    monkeypatch.setattr(backtest_mode, 'sync_publish', lambda event, payload: published.append(event))
+    monkeypatch.setattr(backtest_mode.jh, 'should_execute_silently', lambda: False)
+
+    database = peewee.SqliteDatabase(':memory:')
+    with database.bind_ctx([backtest_session]):
+        database.create_tables([backtest_session])
+        now = jh.now_to_timestamp(True)
+        session_id = '6d1f0c7e-2a4b-4c55-9e8f-3b2a1c0d9e7f'
+        backtest_session.create(id=session_id, status='running', created_at=now, updated_at=now)
+        with pytest.raises(WarmupCandlesNotFound):
+            backtest_mode._handle_sync_no_candles(
+                warmup_error.value, '2024-01-01', _EXCHANGE, client_id=session_id, finish_date='2024-01-02',
+            )
+        stored = backtest_session.get_by_id(session_id)
+
+    # The session ends with the reason, and no import is offered.
+    assert (stored.status, stored.exception) == ('stopped', str(warmup_error.value))
+    assert published == []
+    assert session_status._short_error(stored).startswith(
+        f"Importing won't add the missing warm-up candles for {_SYMBOL} on {_EXCHANGE}."
+    )
+
+
+def test_a_thin_markets_minutes_without_trades_are_not_requested_again(monkeypatch, sqlite_candle_table):
+    # One row every 30 minutes: every gap is shorter than an hour.
+    exchange, symbol = 'Binance Perpetual Futures', 'BTC-USDT'
+    _store_minutes(sqlite_candle_table, exchange, symbol, _WARMUP_START - _DAY, _WARMUP_START + _DAY - 30 * 60_000, step_minutes=30)
+    fetches = []
+    driver = _FakeDriver(fetches)
+    driver.name = exchange
+
+    _run_against_table(monkeypatch, driver, exchange, symbol, '2023-12-31', arrow.get('2024-01-02T00:00:00Z'))
+
+    # Only the minutes after the last stored row, up to now.
+    assert [fetched[1] for fetched in fetches] == [_WARMUP_START + _DAY - 29 * 60_000]
+
+
+def _stored_timestamps(candle_model, exchange, symbol):
+    return [row[0] for row in candle_model.select(candle_model.timestamp).where(
+        candle_model.exchange == exchange, candle_model.symbol == symbol,
+    ).order_by(candle_model.timestamp).tuples()]
+
+
+@pytest.mark.parametrize('stored_timeframe', ['1m', None])
+def test_a_gap_refill_requests_only_the_missing_minutes(monkeypatch, sqlite_candle_table, stored_timeframe):
+    # A one-hour hole at 01:00. Rows from older Jesse versions have no timeframe, so the unique
+    # index doesn't stop a new 1m row at the same timestamp: only the hole may be written.
+    exchange, symbol = 'Binance Perpetual Futures', 'BTC-USDT'
+    _store_minutes(sqlite_candle_table, exchange, symbol, _WARMUP_START, _WARMUP_START + _HOUR - 60_000)
+    _store_minutes(sqlite_candle_table, exchange, symbol, _WARMUP_START + 2 * _HOUR, _WARMUP_START + _DAY - 60_000)
+    sqlite_candle_table.update(timeframe=stored_timeframe).execute()
+    fetches = []
+    driver = _FakeDriver(fetches)
+    driver.name = exchange
+
+    _run_against_table(monkeypatch, driver, exchange, symbol, '2024-01-01', arrow.get('2024-01-02T00:00:00Z'))
+
+    timestamps = _stored_timestamps(sqlite_candle_table, exchange, symbol)
+    assert timestamps == list(range(_WARMUP_START, _WARMUP_START + _DAY, 60_000))
+    assert [fetched[1] for fetched in fetches] == [_WARMUP_START + _HOUR]
+
+
+def test_an_interrupted_gap_refill_is_finished_by_the_next_import(monkeypatch, sqlite_candle_table):
+    # A 750-minute hole and 720-minute provider pages: the 30-minute piece is requested first, so
+    # an interruption leaves a whole page missing, which the next import still finds.
+    exchange, symbol = 'Binance Perpetual Futures', 'BTC-USDT'
+    _store_minutes(sqlite_candle_table, exchange, symbol, _WARMUP_START, _WARMUP_START + _HOUR - 60_000)
+    _store_minutes(sqlite_candle_table, exchange, symbol, _WARMUP_START + _HOUR + 750 * 60_000, _WARMUP_START + _DAY - 60_000)
+    fetches = []
+    driver = _FakeDriver(fetches)
+    driver.name = exchange
+    fetch = driver.fetch
+
+    def interrupted_fetch(*args, **kwargs):
+        if fetches:
+            raise RuntimeError('connection lost')
+        return fetch(*args, **kwargs)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(driver, 'fetch', interrupted_fetch)
+        with pytest.raises(RuntimeError, match='connection lost'):
+            _run_against_table(interrupted, driver, exchange, symbol, '2024-01-01', arrow.get('2024-01-02T00:00:00Z'))
+    assert len(_stored_timestamps(sqlite_candle_table, exchange, symbol)) == 1440 - 720
+
+    _run_against_table(monkeypatch, driver, exchange, symbol, '2024-01-01', arrow.get('2024-01-02T00:00:00Z'))
+
+    assert _stored_timestamps(sqlite_candle_table, exchange, symbol) == list(range(_WARMUP_START, _WARMUP_START + _DAY, 60_000))
+
+
+def test_a_stock_import_keeps_the_closures_between_its_sessions(monkeypatch, sqlite_candle_table):
+    from jesse.services.historical_data.fmp import FMPStocksProvider, FMP_FOUR_HOUR_URL
+
+    exchange, symbol = 'FMP Stocks', 'SPY-USD'
+    # Regular sessions (14:30-20:59 UTC) of Friday 2023-12-29 and Tuesday 2024-01-02.
+    for session_start in (_WARMUP_START - 3 * _DAY + 14 * _HOUR + 30 * 60_000, _WARMUP_START + _DAY + 14 * _HOUR + 30 * 60_000):
+        _store_minutes(sqlite_candle_table, exchange, symbol, session_start, session_start + 390 * 60_000 - 60_000)
+    requests = []
+
+    def provider_response(url, *args):
+        requests.append('4h' if url == FMP_FOUR_HOUR_URL else '1m')
+        return [{'date': '2024-01-02 09:30:00'}] if url == FMP_FOUR_HOUR_URL else []
+
+    provider = FMPStocksProvider(credential_loader=lambda: '')
+    monkeypatch.setattr(provider, '_resolve', lambda *args: SimpleNamespace(timezone='America/New_York', provider_symbol='SPY'))
+    monkeypatch.setattr(provider, '_request_json', provider_response)
+
+    result = _run_against_table(monkeypatch, provider, exchange, symbol, '2024-01-02', arrow.get('2024-01-03T00:00:00Z'))
+
+    # Nights, the weekend and the holiday stay as they are: one request after the last stored row.
+    assert requests == ['1m']
+    assert 'since "2024-01-02" through "2024-01-02"' in result
 
 
 def test_import_empty_response_raises_stable_error(monkeypatch):

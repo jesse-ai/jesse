@@ -22,6 +22,21 @@ class CandleNotFoundInDatabase(Exception):
     pass
 
 
+class WarmupCandlesNotFound(CandleNotFoundInDatabase):
+    """Too few warm-up candles are stored right before the start date.
+
+    ``import_start_date`` is the date an import must start from to fill the missing ones, or None
+    when importing can't (the gaps are times the exchange had no trades).
+    """
+
+    def __init__(self, message: str, import_start_date: str | None = None):
+        super().__init__(message)
+        self.import_start_date = import_start_date
+
+    def __reduce__(self):
+        return type(self), (str(self), self.import_start_date)
+
+
 class CandleNotFoundInExchange(Exception):
     pass
 

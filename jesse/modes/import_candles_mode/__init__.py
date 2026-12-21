@@ -28,6 +28,7 @@ from jesse.services.historical_data import (
 )
 from jesse.services.historical_data.errors import ProviderPaginationError
 from jesse.repositories import candle_repository
+from jesse.services.candle_service import REFILLED_GAP_MS, stored_gaps, trades_around_the_clock
 
 
 # Retained only for the inactive legacy fill helper; the shared importer never synthesizes gaps.
@@ -178,6 +179,27 @@ def _missing_import_ranges(
     suffix_start = max(requested_start, latest_stored + interval)
     if suffix_start < requested_end:
         ranges.append((suffix_start, requested_end))
+    return ranges
+
+
+def _gap_refill_ranges(gaps: list[tuple[int, int]], max_candles: int) -> list[tuple[int, int]]:
+    """Split stored gaps into the ranges that refill them, in the order to request them.
+
+    Each gap is requested exactly, so no stored row is sent again, and backward from the next
+    stored row, like a prefix backfill: every committed page extends that row's run, so an
+    interrupted refill leaves the gap's start missing, where the next import from the same date
+    finds it again. The part shorter than one provider page, at the gap's end, goes first; what an
+    interruption leaves is then whole pages, longer than ``REFILLED_GAP_MS`` (every crypto driver's
+    page holds 200 minutes or more).
+    """
+    page_span = max_candles * 60_000
+    ranges = []
+    for gap_start, gap_end in gaps:
+        whole_pages_end = gap_end - (gap_end - gap_start) % page_span
+        if gap_end > whole_pages_end:
+            ranges.append((whole_pages_end, gap_end))
+        if whole_pages_end > gap_start:
+            ranges.append((gap_start, whole_pages_end))
     return ranges
 
 
@@ -344,6 +366,7 @@ def _run(
         else:
             effective_start_timestamp = max(start_timestamp, available_timestamp)
 
+    refill_ranges: list[tuple[int, int]] = []
     import_ranges = _missing_import_ranges(
         effective_start_timestamp,
         end_timestamp,
@@ -359,6 +382,17 @@ def _run(
         import_ranges = _missing_live_candle_ranges(
             exchange, symbol, effective_start_timestamp, end_timestamp, max_candles,
         )
+    elif latest_timestamp is not None and trades_around_the_clock(exchange):
+        # A 24/7 market's import also fills the stored gaps of an hour or more on its start date,
+        # including one that date falls inside, to their end. A backtest's warm-up error names
+        # that date for the gap an older and a newer import left. Only the start day is checked:
+        # re-running an old import to bring it up to date must not request every hole again.
+        # Markets that close keep their interior gaps: nights, weekends and holidays.
+        refill_ranges = _gap_refill_ranges(
+            stored_gaps(exchange, symbol, start_timestamp, start_timestamp + 86_400_000, REFILLED_GAP_MS),
+            max_candles,
+        )
+        import_ranges = import_ranges + refill_ranges
     total_span = end_timestamp - effective_start_timestamp
     work_span = sum(range_end - range_start for range_start, range_end in import_ranges)
     completed_span = total_span - work_span
@@ -383,13 +417,15 @@ def _run(
         )
 
     for range_start, range_end in import_ranges:
-        # Prefix backfills move toward older timestamps so each committed page extends the stored
-        # boundary. A failed run therefore remains resumable instead of bracketing an interior hole.
+        # Prefix backfills and gap refills move toward older timestamps so each committed page
+        # extends the stored boundary. A failed run therefore remains resumable instead of
+        # bracketing an interior hole.
         is_prefix_backfill = first_timestamp is not None and range_end <= first_timestamp
-        cursor = range_end if is_prefix_backfill else range_start
-        while (cursor > range_start if is_prefix_backfill else cursor < range_end):
+        backward = is_prefix_backfill or (range_start, range_end) in refill_ranges
+        cursor = range_end if backward else range_start
+        while (cursor > range_start if backward else cursor < range_end):
             _raise_if_cancelled(client_id, running_via_dashboard)
-            if is_prefix_backfill:
+            if backward:
                 page_start = max(range_start, cursor - max_candles * interval)
                 page_end = cursor
             else:
@@ -450,7 +486,7 @@ def _run(
 
             covered_end = page_end
             if (
-                not is_prefix_backfill
+                not backward
                 and batch.next_available_timestamp is not None
                 and batch.next_available_timestamp > covered_end
             ):
@@ -469,12 +505,12 @@ def _run(
                 completed,
                 total_span,
                 remaining_seconds,
-                page_start if is_prefix_backfill else covered_end - interval,
+                page_start if backward else covered_end - interval,
                 running_via_dashboard,
                 show_progressbar,
                 progress_callback,
             )
-            cursor = page_start if is_prefix_backfill else covered_end
+            cursor = page_start if backward else covered_end
 
             if completed_work < work_span and provider.capabilities.request_delay_seconds:
                 time.sleep(provider.capabilities.request_delay_seconds)

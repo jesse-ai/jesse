@@ -309,6 +309,11 @@ def _handle_sync_no_candles(e, start_date, exchange, client_id=None, finish_date
         match = re.search(r"for (.*?) on (.*?)$", str(e))
         if match:
             symbol = match.group(1)
+    if isinstance(e, exceptions.WarmupCandlesNotFound) and e.import_start_date is None:
+        # The warm-up's gaps are times without trades; its message says importing can't fill them,
+        # so no import is offered.
+        _store_missing_candles_error(client_id, str(e))
+        raise e
 
     if symbol:
         # Compute the earliest date the run actually needs (warm-up candles included)
@@ -322,6 +327,10 @@ def _handle_sync_no_candles(e, start_date, exchange, client_id=None, finish_date
             f" (which includes {warmup_num} warm-up candles before the start date). "
             f"Import candles for {symbol} on {exchange} starting {required_start}, then re-run."
         )
+        if isinstance(e, exceptions.WarmupCandlesNotFound):
+            # The warm-up error names the gap and the import date that fills it.
+            required_start = e.import_start_date
+            message = str(e)
 
         sync_publish(
             "missing_candles",
@@ -333,15 +342,7 @@ def _handle_sync_no_candles(e, start_date, exchange, client_id=None, finish_date
             },
         )
 
-        # Persist a terminal error so polling clients never mistake this failed run
-        # for active work.
-        if client_id is not None and not jh.should_execute_silently():
-            from jesse.models.BacktestSession import (
-                store_backtest_session_exception,
-                update_backtest_session_status,
-            )
-            store_backtest_session_exception(client_id, message, '')
-            update_backtest_session_status(client_id, 'stopped')
+        _store_missing_candles_error(client_id, message)
 
         raise exceptions.CandlesNotFound({
             'message': message,
@@ -352,6 +353,18 @@ def _handle_sync_no_candles(e, start_date, exchange, client_id=None, finish_date
             'type': 'missing_candles'
         })
     raise e
+
+
+def _store_missing_candles_error(client_id, message: str) -> None:
+    # Persist a terminal error so polling clients never mistake this failed run
+    # for active work.
+    if client_id is not None and not jh.should_execute_silently():
+        from jesse.models.BacktestSession import (
+            store_backtest_session_exception,
+            update_backtest_session_status,
+        )
+        store_backtest_session_exception(client_id, message, '')
+        update_backtest_session_status(client_id, 'stopped')
 
 
 def _get_formatted_candles_for_frontend():
@@ -460,15 +473,18 @@ def suggested_warmup_import_start(start_date: str, exchange: str) -> str:
     warmup_num = jh.get_config('env.data.warmup_candles_num', 210)
     if warmup_num <= 0:
         return start_date
-    timeframe_minutes = jh.timeframe_to_one_minutes(jh.max_timeframe(config['app']['considering_timeframes']))
+    max_timeframe = jh.max_timeframe(config['app']['considering_timeframes'])
+    timeframe_minutes = jh.timeframe_to_one_minutes(max_timeframe)
     asset_class = exchange_info.get(exchange, {}).get('asset_class')
     if not asset_class or asset_class == 'crypto':
-        lookback_ms = warmup_num * timeframe_minutes * 2 * 60_000
-    else:
-        candles_per_trading_day = max(1, _SHORTEST_SESSION_MINUTES // timeframe_minutes)
-        trading_days = -(-warmup_num // candles_per_trading_day)
-        calendar_days = -(-trading_days * 7 // 5) + _HOLIDAY_SLACK_DAYS
-        lookback_ms = calendar_days * 86_400_000
+        # The warmup loader takes a 24/7 market's warmup only from this same window.
+        return jh.timestamp_to_date(candle_service.warmup_lookback_start(
+            jh.date_to_timestamp(start_date), warmup_num, max_timeframe,
+        ))
+    candles_per_trading_day = max(1, _SHORTEST_SESSION_MINUTES // timeframe_minutes)
+    trading_days = -(-warmup_num // candles_per_trading_day)
+    calendar_days = -(-trading_days * 7 // 5) + _HOLIDAY_SLACK_DAYS
+    lookback_ms = calendar_days * 86_400_000
     return jh.timestamp_to_date(jh.date_to_timestamp(start_date) - lookback_ms)
 
 
@@ -602,11 +618,40 @@ def _uses_observed_timestamp_replay(candles: dict) -> bool:
         timestamps = candle_data['candles'][:, 0]
         if len(timestamps) > 1 and not (np.diff(timestamps) == 60_000).all():
             return True
+        if _warmup_breaks_minute_index(candle_data):
+            return True
         if reference_timestamps is None:
             reference_timestamps = timestamps
         elif not np.array_equal(timestamps, reference_timestamps):
             return True
     return False
+
+
+def _warmup_breaks_minute_index(candle_data: dict) -> bool:
+    """Whether a 24/7 series' injected warmup can't share the dense simulators' minute index.
+
+    The dense simulators decide that a higher-timeframe candle is complete by counting stored 1m
+    rows. That count is right only when the warmup starts on a bucket boundary of the largest
+    timeframe and runs minute by minute into the first trading row. Warmup with missing minutes,
+    or warmup that ends before the trading candles begin, would make every candle of the run
+    close at the wrong minute. Markets that close keep their existing path.
+    """
+    exchange, symbol = candle_data['exchange'], candle_data['symbol']
+    if not candle_service.trades_around_the_clock(exchange):
+        return False
+    storage = store.candles.storage.get(jh.key(exchange, symbol, timeframes.MINUTE_1))
+    if storage is None or not len(storage):
+        return False
+    array, index = storage.snapshot()
+    warmup_timestamps = array[:index + 1, 0]
+    largest_timeframe_ms = jh.timeframe_to_one_minutes(
+        jh.max_timeframe(config['app']['considering_timeframes'])
+    ) * 60_000
+    return bool(
+        warmup_timestamps[0] % largest_timeframe_ms != 0
+        or warmup_timestamps[-1] + 60_000 != candle_data['candles'][0, 0]
+        or (len(warmup_timestamps) > 1 and not (np.diff(warmup_timestamps) == 60_000).all())
+    )
 
 
 def _supports_observed_timestamp_replay_scope() -> bool:
@@ -720,8 +765,16 @@ def _build_timestamp_replay_plan(
             })
             event['sources'].append((key, index))
 
+        # A 24/7 market's last warmup bucket closed before the start and is already stored.
+        # Releasing it on the first row would run the strategy on the candle forming there, so
+        # only markets that close release it (the session before the start, at the next open).
+        stored_until = (
+            None
+            if candle_service.trades_around_the_clock(candles[key]['exchange'])
+            else _stored_source_end(candles[key])
+        )
         schedule = _timestamp_bucket_generation_schedule(
-            candle_array, generating_timeframes, _stored_source_end(candles[key])
+            candle_array, generating_timeframes, stored_until
         )
         for release_index, updates in schedule.items():
             if release_index < first_trading_index:

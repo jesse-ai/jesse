@@ -1,7 +1,7 @@
 from typing import Tuple
 import numpy as np
 import arrow
-from jesse.exceptions import CandleNotFoundInDatabase, InvalidDateRange, RouteNotFound
+from jesse.exceptions import CandleNotFoundInDatabase, InvalidDateRange, RouteNotFound, WarmupCandlesNotFound
 import jesse.helpers as jh
 from jesse.services import logger
 from jesse.routes import router
@@ -380,6 +380,12 @@ def _get_observed_warmup_candles_from_db(
         caching: bool = False,
 ) -> np.ndarray:
     """Load source rows covering the requested number of completed observed clock buckets."""
+    if trades_around_the_clock(exchange):
+        return _get_recent_warmup_candles_from_db(
+            exchange, symbol, trading_start_timestamp, candle_count, timeframe,
+        )
+
+    # Markets that close: warmup reaches back past nights, weekends and holidays.
     from jesse.models.Candle import Candle
     from jesse.services.cache import cache
 
@@ -449,6 +455,247 @@ def _get_observed_warmup_candles_from_db(
     )
     if caching:
         cache.set_value(cache_key, candles_tuple, expire_seconds=60 * 60 * 24 * 7)
+    return np.array(candles_tuple)
+
+
+def trades_around_the_clock(exchange: str) -> bool:
+    """Whether the exchange's markets trade 24/7, so their warmup is the time right before the start.
+
+    Jesse's crypto exchanges are the 24/7 markets. Stock, currency, index, futures, commodity and
+    Custom Data sources close, and their warmup spans nights, weekends and holidays. Exchanges
+    Jesse doesn't list keep the behaviour of markets that close.
+    """
+    from jesse.info import exchange_info
+
+    return exchange_info.get(exchange, {}).get('asset_class') == 'crypto'
+
+
+def warmup_lookback_start(trading_start_timestamp: int, candle_count: int, timeframe: str) -> int:
+    """The earliest timestamp a 24/7 market's warmup may come from.
+
+    That is twice the warmup period before the start, floored to the UTC day. A backtest's
+    "import missing candles" suggestion starts from this date when the warm-up error doesn't name
+    the gap to fill.
+    """
+    lookback_ms = candle_count * jh.timeframe_to_one_minutes(timeframe) * 2 * 60_000
+    return jh.timestamp_to_arrow(trading_start_timestamp - lookback_ms).floor('day').int_timestamp * 1000
+
+
+# A 24/7 market's import refills a stored gap at least this long on its start date. Shorter gaps
+# are the minutes without trades of thin markets, which re-requesting would never fill.
+REFILLED_GAP_MS = 60 * 60_000
+
+
+def stored_gaps(
+        exchange: str,
+        symbol: str,
+        start: int,
+        end: int,
+        minimum_ms: int,
+        include_edges: bool = False,
+) -> list[tuple[int, int]]:
+    """Return the gaps in a market's stored 1m rows that overlap ``start``..``end``.
+
+    A gap is ``(its first missing minute, the next stored row)`` and is listed when at least
+    ``minimum_ms`` of it is missing, measured over the whole gap. A gap that ``start`` falls inside
+    is listed from ``start``. With ``include_edges``, time with no stored row before or after it
+    inside the range counts as a gap too, ending at ``end`` or starting at ``start``.
+    """
+    from peewee import fn
+    from jesse.models.Candle import Candle
+
+    series = (
+        (Candle.exchange == exchange),
+        (Candle.symbol == symbol),
+        (Candle.timeframe == '1m') | Candle.timeframe.is_null(),
+    )
+    previous = Candle.select(fn.MAX(Candle.timestamp)).where(*series, Candle.timestamp < start).scalar()
+    closing = Candle.select(fn.MIN(Candle.timestamp)).where(*series, Candle.timestamp >= end).scalar()
+    bounds = [Candle.timestamp >= (start if previous is None else previous)]
+    if closing is not None:
+        bounds.append(Candle.timestamp <= closing)
+    following = fn.LEAD(Candle.timestamp).over(order_by=[Candle.timestamp])
+    rows = (
+        Candle.select(Candle.timestamp.alias('timestamp'), following.alias('following'))
+        .where(*series, *bounds)
+        .alias('rows')
+    )
+    found = (
+        Candle.select(rows.c.timestamp, rows.c.following)
+        .from_(rows)
+        .where(rows.c.following - rows.c.timestamp >= minimum_ms + 60_000)
+        .order_by(rows.c.timestamp)
+        .tuples()
+    )
+    gaps = [
+        (max(start, int(timestamp) + 60_000), int(next_row))
+        for timestamp, next_row in found
+        if int(timestamp) + 60_000 < end and int(next_row) > start
+    ]
+    if include_edges:
+        if previous is None:
+            first = Candle.select(fn.MIN(Candle.timestamp)).where(*series, Candle.timestamp >= start).scalar()
+            leading_end = end if first is None else min(int(first), end)
+            if leading_end - start >= minimum_ms:
+                gaps.insert(0, (start, leading_end))
+        if closing is None:
+            last = Candle.select(fn.MAX(Candle.timestamp)).where(*series, Candle.timestamp < end).scalar()
+            if last is not None and end - (int(last) + 60_000) >= minimum_ms:
+                gaps.append((max(start, int(last) + 60_000), end))
+    return gaps
+
+
+def _missing_warmup_error(
+        exchange: str,
+        symbol: str,
+        trading_start_timestamp: int,
+        lookback_start: int,
+        found: int,
+        candle_count: int,
+        timeframe: str,
+) -> WarmupCandlesNotFound:
+    """Explain a warmup that doesn't fit its window, naming the gap and the import that fills it.
+
+    The longest gap of at least ``REFILLED_GAP_MS`` is named: filling it leaves at most half of the
+    window empty when it is one of two gaps, so the next backtest usually runs. An import fills the
+    gaps on its start day, so the suggested date is that gap's day, or the window's first day when
+    the window begins inside the gap. Without such a gap, importing can't help.
+    """
+    def moment(timestamp: int) -> str:
+        return jh.timestamp_to_time(timestamp)[:16].replace('T', ' ')
+
+    # What to do comes first: status previews show only the start of a long message.
+    lookback_date = jh.timestamp_to_date(lookback_start)
+    summary = (
+        f'Only {found} of {candle_count} required completed {timeframe} warmup candles were found '
+        f'between {lookback_date} and {jh.timestamp_to_date(trading_start_timestamp)}'
+    )
+
+    def length_in_window(gap: tuple[int, int]) -> int:
+        return min(gap[1], trading_start_timestamp) - gap[0]
+
+    long_gaps = stored_gaps(
+        exchange, symbol, lookback_start, trading_start_timestamp, REFILLED_GAP_MS, include_edges=True,
+    )
+    if long_gaps:
+        gap_start, gap_end = max(long_gaps, key=length_in_window)
+        import_start = lookback_start if gap_start <= lookback_start else (
+            jh.timestamp_to_arrow(gap_start).floor('day').int_timestamp * 1000
+        )
+        import_date = jh.timestamp_to_date(import_start)
+        return WarmupCandlesNotFound(
+            f'Import candles for {symbol} on {exchange} starting {import_date}, then run the backtest '
+            f'again. {summary}; none are stored from {moment(gap_start)} to {moment(gap_end)}, and '
+            f'warm-up candles must come from the period right before the start date.',
+            import_date,
+        )
+
+    short_gaps = stored_gaps(
+        exchange, symbol, lookback_start, trading_start_timestamp, 60_000, include_edges=True,
+    )
+    if short_gaps:
+        gap_start, gap_end = max(short_gaps, key=length_in_window)
+        reason = (
+            f'The longest gap in that period, from {moment(gap_start)} to {moment(gap_end)}, is shorter '
+            f'than an hour: '
+            f'the exchange most likely had no trades then'
+        )
+    else:
+        reason = 'No gap in that period is an hour long: the exchange most likely had no trades then'
+    return WarmupCandlesNotFound(
+        f"Importing won't add the missing warm-up candles for {symbol} on {exchange}. {summary}. "
+        f'{reason}. Start the backtest later or use fewer warm-up candles.',
+    )
+
+
+def _get_recent_warmup_candles_from_db(
+        exchange: str,
+        symbol: str,
+        trading_start_timestamp: int,
+        candle_count: int,
+        timeframe: str,
+) -> np.ndarray:
+    """Load a 24/7 market's warmup from the window right before the start.
+
+    The warmup is the ``candle_count`` most recent completed clock buckets that hold rows inside
+    ``warmup_lookback_start()``'s window. Rows before the window are never used: reaching past a
+    long gap (an older import that ended, then a newer one that began later) would warm the
+    strategy up on prices from months earlier. Empty buckets inside the window are allowed. Thin
+    exchanges skip minutes without trades, and outages or restarted imports leave holes. The
+    backtest then builds the candles from their timestamps. Because the window is twice the warmup
+    period, up to half of its buckets may be empty before the backtest asks for an import.
+
+    The warmup isn't cached: a corrected or re-imported row must reach the next backtest, and the
+    grouped query below reads 210 daily candles in about half a second.
+    """
+    from peewee import SQL, fn
+    from jesse.models.Candle import Candle
+
+    timeframe_ms = jh.timeframe_to_one_minutes(timeframe) * 60_000
+    lookback_start = warmup_lookback_start(trading_start_timestamp, candle_count, timeframe)
+    series = (
+        (Candle.exchange == exchange),
+        (Candle.symbol == symbol),
+        (Candle.timeframe == '1m') | Candle.timeframe.is_null(),
+    )
+    window = series + (
+        Candle.timestamp >= lookback_start,
+        Candle.timestamp < trading_start_timestamp,
+    )
+
+    # Newest buckets first, with each bucket's first row. Two more than required are read: the
+    # newest may still be open at the start (3D and 1W buckets don't end on a UTC day), and the
+    # oldest bucket of the window may be cut short.
+    bucket_start = (Candle.timestamp / timeframe_ms) * timeframe_ms
+    buckets = [
+        (int(start), int(first_timestamp))
+        for start, first_timestamp in (
+            Candle.select(bucket_start, fn.MIN(Candle.timestamp))
+            .where(*window)
+            .group_by(SQL('1'))
+            .order_by(SQL('1 DESC'))
+            .limit(candle_count + 2)
+            .tuples()
+        )
+    ]
+    completed = [
+        (start, first_timestamp) for start, first_timestamp in buckets
+        if start >= lookback_start and start + timeframe_ms <= trading_start_timestamp
+    ]
+    # Fewer rows than the limit means the window's oldest bucket was read. If its first row isn't
+    # at the bucket start, its earlier minutes may be missing data rather than minutes without
+    # trades, so it doesn't count as a completed candle.
+    if (
+        len(buckets) < candle_count + 2
+        and completed
+        and completed[-1][0] == buckets[-1][0]
+        and completed[-1][1] != completed[-1][0]
+    ):
+        completed.pop()
+
+    if len(completed) < candle_count:
+        raise _missing_warmup_error(
+            exchange, symbol, trading_start_timestamp, lookback_start, len(completed), candle_count, timeframe,
+        )
+
+    earliest_bucket_start = completed[candle_count - 1][0]
+    candles_tuple = list(
+        Candle.select(
+            Candle.timestamp,
+            Candle.open,
+            Candle.close,
+            Candle.high,
+            Candle.low,
+            Candle.volume,
+        )
+        .where(
+            *series,
+            Candle.timestamp >= earliest_bucket_start,
+            Candle.timestamp < trading_start_timestamp,
+        )
+        .order_by(Candle.timestamp.asc())
+        .tuples()
+    )
     return np.array(candles_tuple)
 
 
