@@ -64,8 +64,8 @@ def _store(exchange: str, first_timestamp: int, last_timestamp: int, step_minute
         }
         for i, timestamp in enumerate(range(first_timestamp, last_timestamp + 1, step_minutes * MINUTE))
     ]
-    for batch_start in range(0, len(rows), 5_000):
-        Candle.insert_many(rows[batch_start:batch_start + 5_000]).execute()
+    for batch_start in range(0, len(rows), 3_000):
+        Candle.insert_many(rows[batch_start:batch_start + 3_000]).execute()
 
 
 def _warmup(exchange: str, count: int, timeframe: str = '1h') -> np.ndarray:

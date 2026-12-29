@@ -222,8 +222,8 @@ def _store_minutes(candle_model, exchange, symbol, first_timestamp, last_timesta
         }
         for timestamp in range(first_timestamp, last_timestamp + 1, step_minutes * 60_000)
     ]
-    for offset in range(0, len(rows), 5_000):
-        candle_model.insert_many(rows[offset:offset + 5_000]).execute()
+    for offset in range(0, len(rows), 3_000):
+        candle_model.insert_many(rows[offset:offset + 3_000]).execute()
 
 
 def _run_against_table(monkeypatch, provider, exchange, symbol, start_date, fixed_now):
