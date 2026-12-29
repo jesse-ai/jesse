@@ -30,6 +30,7 @@ import jesse.mcp.tools.services.candles as candles_service
 from jesse.controllers import candles_controller
 from jesse.mcp.server import create_mcp_server
 from jesse.models.Candle import Candle
+from jesse.models.Option import Option
 from jesse.repositories import candle_repository
 from jesse.services import auth
 
@@ -143,7 +144,8 @@ def api(tmp_path, project, monkeypatch):
     app.include_router(candles_controller.export_router)
     app.include_router(candles_controller.router)
     db = peewee.SqliteDatabase(str(tmp_path / 'candles.db'))
-    with db.bind_ctx([Candle]):
+    with db.bind_ctx([Candle, Option]):
+        db.create_tables([Option])
         db.execute_sql(CANDLE_SCHEMA)
         db.execute_sql('CREATE UNIQUE INDEX candle_series ON candle (exchange, symbol, timeframe, timestamp)')
         yield TestClient(app, raise_server_exceptions=False)

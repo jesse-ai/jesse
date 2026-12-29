@@ -11,6 +11,7 @@ import jesse.helpers as jh
 import jesse.mcp.tools.services.candles as candles_service
 from jesse.controllers import candles_controller
 from jesse.models.Candle import Candle
+from jesse.models.Option import Option
 from jesse.repositories import candle_repository
 from jesse.services import auth
 
@@ -42,7 +43,8 @@ CANDLE_SCHEMA = """
 def sqlite_candles():
     """Bind the Candle model to a throwaway in-memory database for the test."""
     db = peewee.SqliteDatabase(':memory:')
-    with db.bind_ctx([Candle]):
+    with db.bind_ctx([Candle, Option]):
+        db.create_tables([Option])
         db.execute_sql(CANDLE_SCHEMA)
         db.execute_sql('CREATE UNIQUE INDEX candle_series ON candle (exchange, symbol, timeframe, timestamp)')
         yield db
@@ -206,7 +208,7 @@ def test_copy_uses_time_ordered_ids_on_postgres_and_random_ids_elsewhere(sqlite_
     assert 'randomblob' in sqlite_sql
 
     postgres = peewee.PostgresqlDatabase('unused', autoconnect=False)
-    with postgres.bind_ctx([Candle]):
+    with postgres.bind_ctx([Candle, Option]):
         postgres_sql = candle_repository._new_candle_id_sql().sql
     assert 'clock_timestamp()' in postgres_sql
     assert postgres_sql.endswith('::uuid')

@@ -200,9 +200,12 @@ def sqlite_candle_table():
     """The real Candle model on a throwaway in-memory table, unique per series and minute."""
     import peewee
     from jesse.models.Candle import Candle
+    from jesse.models.Option import Option
 
     db = peewee.SqliteDatabase(':memory:')
-    with db.bind_ctx([Candle]):
+    with db.bind_ctx([Candle, Option]):
+        # Finished imports record the history they checked here.
+        db.create_tables([Option])
         db.execute_sql("""
             CREATE TABLE candle (
                 id TEXT NOT NULL PRIMARY KEY, timestamp BIGINT NOT NULL, open REAL NOT NULL,
@@ -341,8 +344,8 @@ def test_following_the_message_fills_both_btc_holes_of_the_real_database(
 @pytest.mark.parametrize('holes, rounds', [
     # Filling the longer of two gaps leaves at most half of the window empty: one round.
     ([('2023-12-29T00:30', '2023-12-30'), ('2023-12-30T00:30', '2023-12-31')], 1),
-    # With a third, the second import fills the next longest gap.
-    ([('2023-12-29T00:30', '2023-12-30'), ('2023-12-30T00:30', '2023-12-31'), ('2023-12-31T00:30', '2024-01-01')], 2),
+    # The import fills every gap after the date it starts from, however many there are.
+    ([('2023-12-29T00:30', '2023-12-30'), ('2023-12-30T00:30', '2023-12-31'), ('2023-12-31T00:30', '2024-01-01')], 1),
 ])
 def test_following_the_messages_fills_a_window_with_several_gaps(monkeypatch, sqlite_candle_table, holes, rounds):
     # 36 hourly candles may come from 2023-12-29 on: 72 hours, of which 36 must hold rows.
@@ -472,6 +475,105 @@ def test_an_interrupted_gap_refill_is_finished_by_the_next_import(monkeypatch, s
     _run_against_table(monkeypatch, driver, exchange, symbol, '2024-01-01', arrow.get('2024-01-02T00:00:00Z'))
 
     assert _stored_timestamps(sqlite_candle_table, exchange, symbol) == list(range(_WARMUP_START, _WARMUP_START + _DAY, 60_000))
+
+
+def _import_fake_market(monkeypatch, start: str, now: str, missing: list[tuple[str, str]] = ()):
+    """Import from an exchange that has every minute except ``missing``; returns the fetched starts."""
+    fetches = []
+    driver = _FakeDriver(fetches)
+    driver.name = _EXCHANGE
+    rows = driver._rows
+    absent = [(_date(gap_start), _date(gap_end)) for gap_start, gap_end in missing]
+    driver._rows = lambda *args: [
+        row for row in rows(*args)
+        if not any(gap_start <= row['timestamp'] < gap_end for gap_start, gap_end in absent)
+    ]
+    _run_against_table(monkeypatch, driver, _EXCHANGE, _SYMBOL, start, arrow.get(now))
+    return [fetched[1] for fetched in fetches]
+
+
+@pytest.mark.parametrize('session_start', ['2024-01-04T04:12', '2024-01-02T00:20'])
+@pytest.mark.parametrize('import_start', ['2024-01-01', '2024-01-02'])
+def test_an_import_fills_the_gap_before_a_live_session(monkeypatch, sqlite_candle_table, session_start, import_start):
+    # Import through January 1st, then a session that stores candles from its own start.
+    _import_fake_market(monkeypatch, '2024-01-01', '2024-01-02')
+    _store_minutes(sqlite_candle_table, _EXCHANGE, _SYMBOL, _date(session_start), _date('2024-01-05') - 60_000)
+
+    _import_fake_market(monkeypatch, import_start, '2024-01-06')
+
+    assert _stored_timestamps(sqlite_candle_table, _EXCHANGE, _SYMBOL) == list(
+        range(_date('2024-01-01'), _date('2024-01-06'), 60_000)
+    )
+
+
+def test_an_import_from_an_older_date_fills_a_gap_left_before_checks_were_recorded(monkeypatch, sqlite_candle_table):
+    _store_with_holes(sqlite_candle_table, '2024-01-01', '2024-01-06', [
+        ('2024-01-02T10:00', '2024-01-02T10:05'), ('2024-01-03T19:59', '2024-01-05T04:12'),
+    ])
+
+    _import_fake_market(monkeypatch, '2024-01-01', '2024-01-06')
+
+    assert _stored_timestamps(sqlite_candle_table, _EXCHANGE, _SYMBOL) == list(
+        range(_date('2024-01-01'), _date('2024-01-06'), 60_000)
+    )
+
+
+def test_a_hole_the_exchange_has_is_requested_by_one_import_only(monkeypatch, sqlite_candle_table):
+    outage = ('2024-01-03T02:00', '2024-01-03T04:00')
+    _store_with_holes(sqlite_candle_table, '2024-01-01', '2024-01-06', [outage])
+
+    assert _import_fake_market(monkeypatch, '2024-01-01', '2024-01-07', [outage]) == [
+        _date('2024-01-06'), _date('2024-01-06T12:00'), _date(outage[0]),
+    ]
+    assert _import_fake_market(monkeypatch, '2024-01-01', '2024-01-07T12:00', [outage]) == [_date('2024-01-07')]
+
+
+def test_an_import_of_a_later_period_leaves_older_history_unchecked(monkeypatch, sqlite_candle_table):
+    _import_fake_market(monkeypatch, '2024-01-01', '2024-01-02')
+    _store_minutes(sqlite_candle_table, _EXCHANGE, _SYMBOL, _date('2024-01-04T04:12'), _date('2024-01-06') - 60_000)
+    _import_fake_market(monkeypatch, '2024-01-05', '2024-01-07')
+    assert _date('2024-01-03') not in _stored_timestamps(sqlite_candle_table, _EXCHANGE, _SYMBOL)
+
+    _import_fake_market(monkeypatch, '2024-01-01', '2024-01-07T00:01')
+
+    assert _stored_timestamps(sqlite_candle_table, _EXCHANGE, _SYMBOL) == list(
+        range(_date('2024-01-01'), _date('2024-01-07T00:01'), 60_000)
+    )
+
+
+def test_a_thin_markets_first_check_requests_a_bounded_number_of_long_gaps(monkeypatch, sqlite_candle_table):
+    # One row every two hours, so every gap is long enough to be refilled.
+    _store_minutes(
+        sqlite_candle_table, _EXCHANGE, _SYMBOL, _date('2024-01-01'), _date('2024-01-11') - 2 * _HOUR, step_minutes=120,
+    )
+    # The start day's 12 gaps, the 50 longest of the rest, and the time after the last stored row.
+    assert len(_import_fake_market(monkeypatch, '2024-01-01', '2024-01-11')) <= 12 + importer.MAX_UNCHECKED_GAPS + 1
+
+
+def test_an_interrupted_import_does_not_record_its_period_as_checked(monkeypatch, sqlite_candle_table):
+    _store_with_holes(sqlite_candle_table, '2024-01-01', '2024-01-06', [('2024-01-03', '2024-01-05')])
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(_FakeDriver, 'fetch', lambda *args, **kwargs: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            _import_fake_market(interrupted, '2024-01-01', '2024-01-06')
+    assert importer.candle_repository.get_checked_history(_EXCHANGE, _SYMBOL) == []
+
+
+@pytest.mark.parametrize('delete', [
+    lambda repository: repository.delete_candles_from_db(_EXCHANGE, _SYMBOL),
+    lambda repository: repository.purge_candles_by_exchanges([_EXCHANGE]),
+    lambda repository: repository.copy_candles(_EXCHANGE, _SYMBOL, 'Binance Spot', _SYMBOL, delete_source=True),
+])
+def test_deleting_a_markets_candles_forgets_only_its_checked_history(monkeypatch, sqlite_candle_table, delete):
+    _import_fake_market(monkeypatch, '2024-01-01', '2024-01-02')
+    assert importer.candle_repository.get_checked_history(_EXCHANGE, _SYMBOL) == [(_date('2024-01-01'), _date('2024-01-02'))]
+
+    importer.candle_repository.add_checked_history('Bybit Spot', _SYMBOL, 0, 60_000)
+
+    delete(importer.candle_repository)
+
+    assert importer.candle_repository.get_checked_history(_EXCHANGE, _SYMBOL) == []
+    assert importer.candle_repository.get_checked_history('Bybit Spot', _SYMBOL) == [(0, 60_000)]
 
 
 def test_a_stock_import_keeps_the_closures_between_its_sessions(monkeypatch, sqlite_candle_table):

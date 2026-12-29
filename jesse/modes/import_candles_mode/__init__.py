@@ -34,6 +34,9 @@ from jesse.services.candle_service import REFILLED_GAP_MS, stored_gaps, trades_a
 # Retained only for the inactive legacy fill helper; the shared importer never synthesizes gaps.
 MAX_MISSING_EDGE_MINUTES = 50
 
+# The most gaps one import requests from history that no import has checked yet.
+MAX_UNCHECKED_GAPS = 50
+
 
 def candle_import_progress_key(client_id: str) -> str:
     return f"{ENV_VALUES.get('APP_PORT', '9000')}|candle-import-progress|{client_id}"
@@ -182,6 +185,38 @@ def _missing_import_ranges(
     return ranges
 
 
+def _gaps_to_refill(
+    exchange: str, symbol: str, start: int, stored_from: int, stored_until: int, max_candles: int,
+) -> list[tuple[int, int]]:
+    """The interior gaps that an import of a 24/7 market from ``start`` should fill.
+
+    A live or paper session stores candles from its own start (or its warm-up's), so it leaves a gap
+    after an older import. Every finished import records the history it checked, and only the history
+    outside those records is searched here: a hole the exchange itself has is not requested again.
+    """
+    # The start day is searched every time, for gaps of an hour or more. A backtest's warm-up error
+    # names that date for the gap to fill, and it repairs rows that were removed from the database.
+    gaps = stored_gaps(exchange, symbol, start, start + 86_400_000, REFILLED_GAP_MS)
+
+    checked = candle_repository.get_checked_history(exchange, symbol)
+    cursor = stored_from
+    for checked_start, checked_end in [*checked, (stored_until, stored_until)]:
+        search_end = min(checked_start, stored_until)
+        if cursor < search_end:
+            found = stored_gaps(exchange, symbol, cursor, search_end, 60_000)
+            if any(cursor == end for _, end in checked):
+                # Stored since the last import: at most what importing this period would have cost.
+                found = _cover_with_pages(found, search_end, max_candles)
+            elif len(found) > MAX_UNCHECKED_GAPS:
+                # Minutes without trades are normal in a thin market, and there can be
+                # thousands of them in its older history.
+                long_gaps = [gap for gap in found if gap[1] - gap[0] >= REFILLED_GAP_MS]
+                found = sorted(long_gaps, key=lambda gap: gap[0] - gap[1])[:MAX_UNCHECKED_GAPS]
+            gaps += found
+        cursor = max(cursor, checked_end)
+    return candle_repository.merge_ranges(gaps)
+
+
 def _gap_refill_ranges(gaps: list[tuple[int, int]], max_candles: int) -> list[tuple[int, int]]:
     """Split stored gaps into the ranges that refill them, in the order to request them.
 
@@ -246,6 +281,11 @@ def _missing_live_candle_ranges(
     if cursor < end:
         ranges.append((cursor, end))
 
+    return _cover_with_pages(ranges, end, max_candles)
+
+
+def _cover_with_pages(ranges: list[tuple[int, int]], end: int, max_candles: int) -> list[tuple[int, int]]:
+    """Join sorted missing ranges that share a provider page."""
     # Thousands of isolated no-trade minutes must not cause thousands of requests
     # on every restart. Re-reading stored rows is safe because inserts retain them.
     page_span = max_candles * 60_000
@@ -383,13 +423,12 @@ def _run(
             exchange, symbol, effective_start_timestamp, end_timestamp, max_candles,
         )
     elif latest_timestamp is not None and trades_around_the_clock(exchange):
-        # A 24/7 market's import also fills the stored gaps of an hour or more on its start date,
-        # including one that date falls inside, to their end. A backtest's warm-up error names
-        # that date for the gap an older and a newer import left. Only the start day is checked:
-        # re-running an old import to bring it up to date must not request every hole again.
         # Markets that close keep their interior gaps: nights, weekends and holidays.
         refill_ranges = _gap_refill_ranges(
-            stored_gaps(exchange, symbol, start_timestamp, start_timestamp + 86_400_000, REFILLED_GAP_MS),
+            _gaps_to_refill(
+                exchange, symbol, start_timestamp, max(effective_start_timestamp, first_timestamp),
+                latest_timestamp + interval, max_candles,
+            ),
             max_candles,
         )
         import_ranges = import_ranges + refill_ranges
@@ -523,6 +562,10 @@ def _run(
     ):
         raise CandleNotFoundInExchange(
             f'No observed candles were returned for {symbol} on {exchange} in the requested range'
+        )
+    if trades_around_the_clock(exchange):
+        candle_repository.add_checked_history(
+            exchange, symbol, effective_start_timestamp, observed_latest_timestamp + interval,
         )
     actual_start_timestamp = max(start_timestamp, observed_first_timestamp)
     actual_end_timestamp = min(end_timestamp - interval, observed_latest_timestamp)

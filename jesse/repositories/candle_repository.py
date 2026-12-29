@@ -1,3 +1,4 @@
+import json
 from jesse.models.Candle import Candle
 import jesse.helpers as jh
 from collections.abc import Sequence
@@ -23,10 +24,59 @@ def delete_candles_from_db(exchange: str, symbol: str) -> int:
     Deletes all candles (every stored timeframe) for the given exchange and symbol and
     returns the number of deleted rows.
     """
+    _forget_checked_history(exchange, symbol)
     return Candle.delete().where(
         Candle.exchange == exchange,
         Candle.symbol == symbol
     ).execute()
+
+
+def _checked_history_option(exchange: str, symbol: str) -> str:
+    return f'checked_candle_history:{exchange}:{symbol}'
+
+
+def _forget_checked_history(exchange: str, symbol: str | None = None) -> None:
+    """Call before deleting candles of one market, or of every market of an exchange: a record that
+    outlived its candles would make imports skip their gaps."""
+    from jesse.models.Option import Option
+
+    belongs = (
+        Option.type.startswith(_checked_history_option(exchange, '')) if symbol is None
+        else Option.type == _checked_history_option(exchange, symbol)
+    )
+    Option.delete().where(belongs).execute()
+
+
+def get_checked_history(exchange: str, symbol: str) -> list[tuple[int, int]]:
+    """The ``[start, end)`` ranges of a market's 1m history that finished imports compared with the
+    exchange. A minute missing inside them is one the exchange doesn't have."""
+    from jesse.models.Option import Option
+
+    row = Option.get_or_none(Option.type == _checked_history_option(exchange, symbol))
+    return [(int(start), int(end)) for start, end in json.loads(row.json)] if row else []
+
+
+def add_checked_history(exchange: str, symbol: str, start: int, end: int) -> None:
+    """Record a checked range, joined with the ones it touches."""
+    from jesse.models.Option import Option
+
+    ranges = json.dumps(merge_ranges([*get_checked_history(exchange, symbol), (start, end)]))
+    option_type = _checked_history_option(exchange, symbol)
+    if not Option.update(json=ranges, updated_at=jh.now_to_timestamp(True)).where(Option.type == option_type).execute():
+        Option.insert(
+            id=jh.generate_unique_id(), updated_at=jh.now_to_timestamp(True), type=option_type, json=ranges,
+        ).execute()
+
+
+def merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sort ``[start, end)`` ranges and join the ones that overlap or touch."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 class CandlesAlreadyExist(Exception):
@@ -132,6 +182,8 @@ def copy_candles(
             if boundary is None:
                 break
             last_timestamp = boundary
+    if delete_source:
+        _forget_checked_history(exchange, symbol)
     deleted = Candle.delete().where(source_filter).execute() if delete_source else 0
     return {'copied': copied, 'deleted': deleted}
 
@@ -140,6 +192,8 @@ def purge_candles_by_exchanges(exchanges: list) -> int:
     """
     Deletes all candles for the given list of exchanges. Returns the number of deleted rows.
     """
+    for exchange in exchanges:
+        _forget_checked_history(exchange)
     count = Candle.delete().where(Candle.exchange.in_(exchanges)).execute()
     return count
 
